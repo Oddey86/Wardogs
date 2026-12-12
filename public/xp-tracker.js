@@ -337,6 +337,7 @@
       }
 
       function newSession() {
+        if (activeTimer()) return setNotice('Finish the timed round before starting a new session.', 'error');
         const hasData = sessionSnapshots().length > 0;
         const go = () => {
           const id = crypto.randomUUID ? crypto.randomUUID() : String(Date.now());
@@ -765,6 +766,80 @@
       els.editCancel.addEventListener('click', () => { editingSnapshotId = null; els.editDialog.close(); });
       els.editSave.addEventListener('click', saveEditedSnapshot);
 
+
+      // Optional round timing. Multiple selected classes share the measured interval.
+      const timingPanel = document.createElement('section');
+      timingPanel.className = 'panel';
+      timingPanel.innerHTML = '<div class="panel-head"><div><h2>Round timing &amp; XP rates</h2><small>Select classes before starting. Save a baseline and a final reading.</small></div></div><div class="panel-body"><div id="timingRoles" class="toolbar"></div><div class="toolbar"><strong id="timingClock">00:00:00</strong><button class="btn primary" id="timingStart">Start New Round</button><button class="btn" id="timingPause">Pause</button><button class="btn round" id="timingFinish">Finish Round</button><button class="btn" id="timingNext">Next Round</button><label><input type="checkbox" id="timingSave" checked> Save to rate history</label></div><p id="timingStatus" aria-live="polite"></p><div id="timingRates" class="history-scroll"></div><h3>Overall XP statistics</h3><div id="timingOverall" class="history-scroll"></div><h3>Estimated time to target</h3><div class="toolbar"><select id="timingTargetRole" aria-label="Target class"></select><label>Remaining XP <input id="timingTargetXp" type="number" min="0" placeholder="500000"></label><strong id="timingEstimate"></strong></div></div>';
+      $('.workspace').before(timingPanel);
+      $('#timingRoles').innerHTML = ROLES.map(r => '<label><input type="checkbox" value="'+r.id+'"> '+r.name+'</label>').join(' ');
+      $('#timingTargetRole').innerHTML = ROLES.map(r => '<option value="'+r.id+'">'+r.name+'</option>').join('');
+      function activeTimer() { return currentSession()?.timer || null; }
+      function elapsed(t) { return t ? t.elapsed + (t.started ? Math.max(0, Date.now()-t.started) : 0) : 0; }
+      function rate(x,ms,unit) { return ms>0 && x!=null ? nf.format(Math.round(x*unit/ms)) : '—'; }
+      function selectedRoles() { return [...$('#timingRoles').querySelectorAll('input:checked')].map(e=>e.value); }
+      function startTimer() {
+        if (activeTimer()) return;
+        const baseline=roundBaseline(), roles=selectedRoles();
+        if (!roles.length || !baseline || roles.some(id=>baseline.values[id]?.current==null) || currentRoundReading()) {
+          $('#timingStatus').textContent='Select classes and save a complete baseline before starting. Finish any existing untimed round first.'; return;
+        }
+        currentSession().timer={roles,elapsed:0,started:Date.now(),save:$('#timingSave').checked};
+        persist(); renderTiming();
+      }
+      function pauseTimer() {
+        const t=activeTimer(); if(!t)return;
+        if(t.started){t.elapsed=elapsed(t);t.started=null;}else{t.started=Date.now();}
+        persist();renderTiming();
+      }
+      function stopTimer(next=false) {
+        const t=activeTimer(); if(!t)return;
+        // Freeze immediately, even if the final reading has not yet been saved.
+        if(t.started){t.elapsed=elapsed(t);t.started=null;persist();}
+        const reading=currentRoundReading();
+        if(!reading || t.roles.some(id=>reading.gains[id]==null)){
+          $('#timingStatus').textContent='Timer stopped. Save the final XP reading for every selected class, then press Finish Round again.';renderTiming();return;
+        }
+        const session=currentSession();
+        if(t.save && t.elapsed>0) reading.timing={roles:[...t.roles],durationMs:t.elapsed};
+        delete session.timer;
+        finishRound();
+        $('#timingStatus').textContent='Round finished.';
+        if(next)startTimer();
+        renderTiming();
+      }
+      function renderTiming(){
+        const t=activeTimer(), ms=elapsed(t), sec=Math.floor(ms/1000);
+        $('#timingClock').textContent=[Math.floor(sec/3600),Math.floor(sec/60)%60,sec%60].map(n=>String(n).padStart(2,'0')).join(':');
+        $('#timingStart').disabled=!!t;
+        $('#timingPause').disabled=!t;
+        $('#timingPause').textContent=t&&!t.started?'Resume':'Pause';
+        $('#timingFinish').disabled=!t;
+        $('#timingNext').disabled=!t;
+        els.finishRound.disabled=!!t;
+        $('#timingRoles').querySelectorAll('input').forEach(e=>{e.disabled=!!t;if(t)e.checked=t.roles.includes(e.value);});
+        $('#timingSave').disabled=!!t;
+        if(t)$('#timingSave').checked=t.save;
+        const reading=currentRoundReading();
+        const rows=t?t.roles.map(id=>{const x=reading?.gains?.[id];return '<tr><td>'+ROLES.find(r=>r.id===id).name+'</td><td>'+(x==null?'—':nf.format(x))+'</td><td>'+rate(x,ms,3600000)+'</td><td>'+rate(x,ms,60000)+'</td></tr>';}).join(''):'';
+        $('#timingRates').innerHTML=rows?'<table><thead><tr><th>Class</th><th>Round XP</th><th>XP/hour</th><th>XP/min</th></tr></thead><tbody>'+rows+'</tbody></table>':'';
+        const totals=ROLES.map(r=>{
+          const rounds=state.snapshots.filter(s=>s.kind==='round'&&s.timing?.roles?.includes(r.id)&&s.timing.durationMs>0&&s.gains?.[r.id]!=null);
+          return {...r,n:rounds.length,xp:rounds.reduce((a,s)=>a+s.gains[r.id],0),ms:rounds.reduce((a,s)=>a+s.timing.durationMs,0)};
+        });
+        $('#timingOverall').innerHTML='<table><thead><tr><th>Class</th><th>Rounds</th><th>Hours</th><th>XP</th><th>XP/hour</th><th>XP/min</th></tr></thead><tbody>'+totals.map(r=>'<tr><td>'+r.name+'</td><td>'+r.n+'</td><td>'+(r.ms/3600000).toFixed(2)+'</td><td>'+nf.format(r.xp)+'</td><td>'+rate(r.xp,r.ms,3600000)+'</td><td>'+rate(r.xp,r.ms,60000)+'</td></tr>').join('')+'</tbody></table>';
+        const target=totals.find(r=>r.id===$('#timingTargetRole').value), xp=$('#timingTargetXp').valueAsNumber;
+        $('#timingEstimate').textContent=target?.xp>0&&xp>=0? (xp*target.ms/target.xp/3600000).toFixed(2)+' hours':'Enter remaining XP; saved class history required.';
+      }
+      $('#timingStart').addEventListener('click',startTimer);
+      $('#timingPause').addEventListener('click',pauseTimer);
+      $('#timingFinish').addEventListener('click',()=>stopTimer());
+      $('#timingNext').addEventListener('click',()=>stopTimer(true));
+      $('#timingTargetRole').addEventListener('change',renderTiming);
+      $('#timingTargetXp').addEventListener('input',renderTiming);
+      setInterval(()=>{if(timingPanel.isConnected)renderTiming();},1000);
+
       renderFields(sessionSnapshots().at(-1)?.values || emptyValues());
       renderAll();
+      renderTiming();
     })();
